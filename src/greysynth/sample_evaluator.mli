@@ -35,11 +35,13 @@
     - mba_noiser: rejects noise that is semantically constant;
     - hardcoded_rules_simplifier: asserts each rewrite keeps the outhash. *)
 
-type outhash = int
+type outhash = { digest : int; values : Bitvector.t list }
+(** Complete semantic signature across all samples; [digest] accelerates hash
+    lookup while [values] decides equality. *)
 
 module Fingerprint : sig
-  type t
-  (** The value of an expression on each sample (sample id -> value). *)
+  type t = outhash
+  (** The value of an expression on each sample. *)
 end
 
 type t = {

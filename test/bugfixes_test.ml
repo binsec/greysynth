@@ -110,8 +110,28 @@ let test_sampling_semantics () =
   require (not (E.is_equal simp (c 64 0)))
     "OES must not simplify (x << (y & 63)) ^ (x << y) to 0"
 
+let test_full_signature_equality () =
+  (* Concrete bounded-Hashtbl.hash collision repro: no shifts, pure + and ^ *)
+  Config.evaluator := Sample_evaluator.make 100;
+  Config.c_reject_non_equiv_simplifications := false;
+  let x = E.var "x" 64 "x" and y = E.var "y" 64 "y" in
+  let big = c_z 64 (Z.shift_left Z.one 62) in
+  let expr =
+    E.binary E.Xor
+      (E.binary E.Plus x big)
+      (E.binary E.Plus (E.binary E.Plus y big) (c 64 0))
+  in
+  let simp, _ = Oes.linear_simplify ~seed:false expr in
+  require (not (E.is_equal simp (c 64 0)))
+    "OES collapsed (x + 2^62) ^ ((y + 2^62) + 0) to 0 via hash collision";
+  (* Different widths must produce distinct outhashes *)
+  let ev = Sample_evaluator.make 8 in
+  require (ev.node_to_outhash (c 8 0) <> ev.node_to_outhash (c 64 0))
+    "8-bit and 64-bit zero constants must not share an outhash"
+
 let () =
   test_binsec_simplify ();
   test_global_timeout_clamp ();
   test_sampling_semantics ();
+  test_full_signature_equality ();
   Printf.printf "bugfixes_test: passed\n"
