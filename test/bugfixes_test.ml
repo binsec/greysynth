@@ -1,10 +1,12 @@
 module E = Libterm.Sexpr.Expr
 module U = Greysynth_utils.Utils
 module Config = Greysynth__Config
+module Oes = Greysynth__Oes
 module Synthesis = Greysynth__Synthesis
 
 let require cond msg = if not cond then failwith msg
 let c width v = E.constant (Bitvector.of_int ~size:width v)
+let c_z width z = E.constant (Bitvector.create z width)
 
 let test_binsec_simplify () =
   let x = E.var "x" 64 "x"
@@ -61,7 +63,55 @@ let test_global_timeout_clamp () =
   require timed_out
     "synthesize must raise Timeout_exception when < 1s remains"
 
+let test_sampling_semantics () =
+  let ev = Sample_evaluator.make 16 in
+  let x = E.var "x" 64 "x" and y = E.var "y" 64 "y" in
+  (* Oversized shift follows SMT-LIB (0 / sign-fill), not mod 64 *)
+  let shl64 = E.binary E.Lsl (c 64 1) (c 64 64) in
+  require (Bitvector.is_zeros (ev.eval shl64 0)) "1 << 64 must be 0";
+  let asr64 = E.binary E.Asr (c 64 (-1)) (c 64 64) in
+  require (Bitvector.is_fill (ev.eval asr64 0)) "(-1) >>s 64 must be ~0";
+  (* eval and eval_label agree on oversized shifts *)
+  let rel = Hashtbl.create 4 in
+  let a = E.var "a" 64 "a" and b = E.var "b" 64 "b" in
+  Hashtbl.add rel a (c 64 1);
+  Hashtbl.add rel b (c 64 64);
+  require
+    (Bitvector.equal (ev.eval shl64 0)
+       (ev.eval_label (E.binary E.Lsl a b) 0 rel))
+    "eval and eval_label disagree on oversized shift";
+  (* Large rotate count must not raise Z.Overflow *)
+  let huge = c_z 64 (Z.shift_left Z.one 63) in
+  ignore (ev.eval (E.binary E.Rol x huge) 1);
+  ignore (ev.eval (E.binary E.Ror x huge) 1);
+  (* Total SMT-LIB division/remainder by zero *)
+  require (Bitvector.is_fill (ev.eval (E.binary E.Udiv (c 8 5) (c 8 0)) 0))
+    "udiv(5, 0) must be ~0";
+  require (Bitvector.equal (ev.eval (E.binary E.Umod (c 8 5) (c 8 0)) 0)
+             (Bitvector.of_int ~size:8 5))
+    "umod(5, 0) must be 5";
+  require (Bitvector.equal (ev.eval (E.binary E.Sdiv (c 8 (-5)) (c 8 0)) 0)
+             (Bitvector.ones 8))
+    "sdiv(-5, 0) must be 1";
+  require (Bitvector.equal (ev.eval (E.binary E.Smod (c 8 (-5)) (c 8 0)) 0)
+             (Bitvector.of_int ~size:8 (-5)))
+    "smod(-5, 0) must be -5";
+  (* 64-bit and 128-bit corner samples must not overflow OCaml int *)
+  let v128 = E.var "w" 128 "w" in
+  require (Bitvector.equal (ev.eval v128 3) (Bitvector.max_sbv 128))
+    "128-bit max_sbv sample mismatch";
+  require (Bitvector.equal (ev.eval v128 4) (Bitvector.min_sbv 128))
+    "128-bit min_sbv sample mismatch";
+  (* Previously known shift limitation: (x << (y & 63)) ^ (x << y) != 0 *)
+  Config.evaluator := Sample_evaluator.make 64;
+  let masked = E.binary E.And y (c 64 63) in
+  let shift_diff = E.binary E.Xor (E.binary E.Lsl x masked) (E.binary E.Lsl x y) in
+  let simp, _ = Oes.linear_simplify ~seed:false shift_diff in
+  require (not (E.is_equal simp (c 64 0)))
+    "OES must not simplify (x << (y & 63)) ^ (x << y) to 0"
+
 let () =
   test_binsec_simplify ();
   test_global_timeout_clamp ();
+  test_sampling_semantics ();
   Printf.printf "bugfixes_test: passed\n"

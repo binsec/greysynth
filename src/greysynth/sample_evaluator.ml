@@ -47,21 +47,46 @@ type t = {
 }
 
 let get_random_value size sample_id nb_samples =
-  let max_signed = (1 lsl (size - 1)) - 1 in
-  let min_signed = -(1 lsl (size - 1)) in
-
   match sample_id with
-  | 0 -> Bitvector.of_int ~size 0
-  | 1 -> Bitvector.of_int ~size 1
-  | 2 -> Bitvector.of_int ~size (-1)
-  | 3 -> Bitvector.of_int ~size max_signed
-  | 4 -> Bitvector.of_int ~size min_signed
+  | 0 -> Bitvector.zeros size
+  | 1 -> Bitvector.ones size
+  | 2 -> Bitvector.fill size
+  | 3 -> Bitvector.max_sbv size
+  | 4 -> Bitvector.min_sbv size
   | _ ->
       let threshold = nb_samples / 10 in
       if sample_id <= 4 + threshold then Bitvector.rand size
       else
         let r = Random.int 101 - 50 in
         Bitvector.of_int ~size r
+
+(* Total SMT-LIB bitvector binary semantics, shared by [eval] and [eval_label]. *)
+let eval_binary f x y =
+  let width = Bitvector.size_of x in
+  if f <> Expr.Concat && width <> Bitvector.size_of y then
+    invalid_arg "sample evaluator: binary operand widths differ";
+  let count = Bitvector.value_of y in
+  match f with
+  | Expr.Lsl | Expr.Lsr | Expr.Asr ->
+      if Z.geq count (Z.of_int width) then
+        if f = Expr.Asr && Bitvector.is_neg x then Bitvector.fill width
+        else Bitvector.zeros width
+      else
+        let amount = Z.to_int count in
+        (match f with
+        | Expr.Lsl -> Bitvector.shift_left x amount
+        | Expr.Lsr -> Bitvector.shift_right x amount
+        | _ -> Bitvector.shift_right_signed x amount)
+  | Expr.Rol | Expr.Ror ->
+      let amount = Z.to_int (Z.rem count (Z.of_int width)) in
+      if f = Expr.Rol then Bitvector.rotate_left x amount
+      else Bitvector.rotate_right x amount
+  | Expr.Udiv when Bitvector.is_zeros y -> Bitvector.fill width
+  | Expr.Sdiv when Bitvector.is_zeros y ->
+      if Bitvector.is_neg x then Bitvector.ones width
+      else Bitvector.fill width
+  | Expr.Umod | Expr.Smod when Bitvector.is_zeros y -> x
+  | _ -> Term.Bv.binary f x y
 
 let make nb_samples : t =
   let forbidden_sample_ids = ref IntSet.empty in
@@ -84,16 +109,10 @@ let make nb_samples : t =
           | Expr.Cst n -> n
           | Expr.Var v -> get_random_value v.size sample_id !nb_models
           | Expr.Unary { f; x; _ } -> Term.Bv.unary f (eval x sample_id)
-          | Expr.Binary { f; x; y; _ } -> (
+          | Expr.Binary { f; x; y; _ } ->
               let x_term = eval x sample_id in
               let y_term = eval y sample_id in
-              match f with
-              | Sexpr.Expr.Lsl | Sexpr.Expr.Lsr | Sexpr.Expr.Asr
-              | Sexpr.Expr.Rol | Sexpr.Expr.Ror ->
-                  let mask = Term.Bv.of_int ~size:(Bitvector.size_of y_term) 63 in
-                  let masked_y = Term.Bv.binary Sexpr.Expr.And y_term mask in
-                  Term.Bv.binary f x_term masked_y
-              | _ -> Term.Bv.binary f x_term y_term)
+              eval_binary f x_term y_term
           | Expr.Ite { c; t; e; _ } ->
               (* condition is a 1-bit truth value; evaluate only the taken
                  branch (avoids spurious division-by-zero in the other one) *)
@@ -122,7 +141,7 @@ let make nb_samples : t =
           | Expr.Unary { f; x; _ } ->
               Term.Bv.unary f (eval_label ~debug x sample_id relations)
           | Expr.Binary { f; x; y; _ } ->
-              Term.Bv.binary f
+              eval_binary f
                 (eval_label ~debug x sample_id relations)
                 (eval_label ~debug y sample_id relations)
           | Expr.Cst n -> n
