@@ -231,21 +231,21 @@ let depth_of_expr expr =
 let are_equivalent ?(show_counter_example = false) (expr1 : Sexpr.Expr.t)
     (expr2 : Sexpr.Expr.t) (timeout : int option) :
     equiv_t * float * (string * Z.t) list option =
+  if Sexpr.Expr.sizeof expr1 <> Sexpr.Expr.sizeof expr2 then (No, 0.0, None)
+  else
   let equiv_start = Unix.gettimeofday () in
 
-  let factory, solver_name =
-    (*match Libsolver.z3 with
-    | Some f -> (f, "Z3")
-    | None -> *)
+  let factory =
     match Libsolver.bitwuzla_cxx with
-    | Some f -> (f, "Bitwuzla C++")
+    | Some f -> Some f
     | None -> (
         match Libsolver.bitwuzla_c with
-        | Some f -> (f, "Bitwuzla C")
-        | None -> failwith "No SMT solver available (tried Z3, Bitwuzla)")
+        | Some f -> Some f
+        | None -> Libsolver.z3)
   in
-
-  ignore solver_name;
+  match factory with
+  | None -> (Unknown, Unix.gettimeofday () -. equiv_start, None)
+  | Some factory ->
 
   let module Factory = (val factory : Libsolver.F) in
   let module Solver = Factory () in
@@ -267,7 +267,8 @@ let are_equivalent ?(show_counter_example = false) (expr1 : Sexpr.Expr.t)
           match Hashtbl.find_opt var_cache key with
           | Some cached -> cached
           | None ->
-              let fresh = Solver.Bv.const v.size v.name in
+              let symbol = Printf.sprintf "v%d" (Hashtbl.length var_cache) in
+              let fresh = Solver.Bv.const v.size symbol in
               Hashtbl.add var_cache key fresh;
               var_list := key :: !var_list;
               fresh)
@@ -286,6 +287,10 @@ let are_equivalent ?(show_counter_example = false) (expr1 : Sexpr.Expr.t)
           | Sexpr.Expr.Plus -> Solver.Bv.add x' y'
           | Sexpr.Expr.Minus -> Solver.Bv.sub x' y'
           | Sexpr.Expr.Mul -> Solver.Bv.mul x' y'
+          | Sexpr.Expr.Udiv -> Solver.Bv.udiv x' y'
+          | Sexpr.Expr.Sdiv -> Solver.Bv.sdiv x' y'
+          | Sexpr.Expr.Umod -> Solver.Bv.urem x' y'
+          | Sexpr.Expr.Smod -> Solver.Bv.srem x' y'
           | Sexpr.Expr.And -> Solver.Bv.logand x' y'
           | Sexpr.Expr.Or -> Solver.Bv.logor x' y'
           | Sexpr.Expr.Xor -> Solver.Bv.logxor x' y'
@@ -294,7 +299,21 @@ let are_equivalent ?(show_counter_example = false) (expr1 : Sexpr.Expr.t)
           | Sexpr.Expr.Asr -> Solver.Bv.shift_right_signed x' y'
           | Sexpr.Expr.Ror -> Solver.Bv.rotate_right x' y'
           | Sexpr.Expr.Rol -> Solver.Bv.rotate_left x' y'
-          | _ -> failwith "Unsupported binary operation")
+          | Sexpr.Expr.Concat -> Solver.Bv.append x' y'
+          | Sexpr.Expr.Eq -> Solver.Bl.to_bv (Solver.Bv.equal x' y')
+          | Sexpr.Expr.Diff -> Solver.Bl.to_bv (Solver.Bv.diff x' y')
+          | Sexpr.Expr.Ule -> Solver.Bl.to_bv (Solver.Bv.ule x' y')
+          | Sexpr.Expr.Ult -> Solver.Bl.to_bv (Solver.Bv.ult x' y')
+          | Sexpr.Expr.Uge -> Solver.Bl.to_bv (Solver.Bv.uge x' y')
+          | Sexpr.Expr.Ugt -> Solver.Bl.to_bv (Solver.Bv.ugt x' y')
+          | Sexpr.Expr.Sle -> Solver.Bl.to_bv (Solver.Bv.sle x' y')
+          | Sexpr.Expr.Slt -> Solver.Bl.to_bv (Solver.Bv.slt x' y')
+          | Sexpr.Expr.Sge -> Solver.Bl.to_bv (Solver.Bv.sge x' y')
+          | Sexpr.Expr.Sgt -> Solver.Bl.to_bv (Solver.Bv.sgt x' y'))
+      | Sexpr.Expr.Ite { c; t; e; _ } ->
+          Solver.Bv.ite
+            (Solver.Bv.to_bl (to_solver_bv c))
+            (to_solver_bv t) (to_solver_bv e)
       | _ -> failwith "Unsupported expression type"
     in
 

@@ -303,22 +303,28 @@ let () =
           in
           (s, t, ce_json)
       | Sample n ->
+          if n <= 0 then failwith "-sample requires a positive integer";
           let ev = Sample_evaluator.make n in
           let t0 = Unix.gettimeofday () in
-          let equiv = ref true in
+          let equiv = ref (Some true) in
           (try
              for sid = 0 to n - 1 do
                let v_obf = ev.eval sexpr_obf sid in
                let v_gt = ev.eval sexpr_gt sid in
                if not (Bitvector.equal v_obf v_gt) then (
-                 equiv := false;
+                 equiv := Some false;
                  raise Exit)
              done
            with
           | Exit -> ()
-          | Division_by_zero -> ());
+          | Division_by_zero -> equiv := None);
           let t = Unix.gettimeofday () -. t0 in
-          let s = if !equiv then "yes" else "no" in
+          let s =
+            match !equiv with
+            | Some true -> "yes"
+            | Some false -> "no"
+            | None -> "ukn"
+          in
           (s, t, `Null)
     in
 

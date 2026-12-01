@@ -134,6 +134,25 @@ let iter_relational_pairs (reps : Sexpr.Expr.t array) emit : unit =
     done
   done
 
+let rewrite_accepted original candidate =
+  if not !c_reject_non_equiv_simplifications then true
+  else (
+    check_timeout ();
+    let timeout =
+      if !g_total_timeout <= 0. then !c_equiv_timeout
+      else
+        let remaining =
+          !g_total_timeout -. (Unix.gettimeofday () -. !g_start_time)
+        in
+        let seconds = int_of_float (floor remaining) in
+        if seconds <= 0 then raise Timeout_exception;
+        min !c_equiv_timeout seconds
+    in
+    let is_equiv, _, _ =
+      Greysynth_utils.Utils.are_equivalent original candidate (Some timeout)
+    in
+    is_equiv = Greysynth_utils.Utils.Yes)
+
 let linear_simplify ?(seed = true) (expr : Sexpr.Expr.t) =
   let cache = Hashtbl.create 100 in
 
@@ -209,30 +228,22 @@ let linear_simplify ?(seed = true) (expr : Sexpr.Expr.t) =
     match n with
     | Sexpr.Expr.Cst _ -> n
     | _ -> (
-        let cached_node =
-          try Hashtbl.find cache outhash
-          with _ ->
-            let error_message =
-              Format.sprintf "Not found in outhash:\n%s"
-                (Greysynth_utils.Utils.pp n)
-            in
-            failwith error_message
-        in
-        if
-          Greysynth_utils.Utils.size_of_expr cached_node
-          < Greysynth_utils.Utils.size_of_expr n
-        then (
-          nb_simplifications := !nb_simplifications + 1;
-          cached_node)
-        else
-          match n with
-          | Sexpr.Expr.Unary r -> Sexpr.Expr.unary r.f (second_pass r.x)
-          | Sexpr.Expr.Binary r ->
-              Sexpr.Expr.binary r.f (second_pass r.x) (second_pass r.y)
-          | Sexpr.Expr.Ite r ->
-              Sexpr.Expr.ite (second_pass r.c) (second_pass r.t)
-                (second_pass r.e)
-          | _ -> n)
+        match Hashtbl.find_opt cache outhash with
+        | Some cached_node
+          when Greysynth_utils.Utils.size_of_expr cached_node
+               < Greysynth_utils.Utils.size_of_expr n
+               && rewrite_accepted n cached_node ->
+            nb_simplifications := !nb_simplifications + 1;
+            cached_node
+        | _ -> (
+            match n with
+            | Sexpr.Expr.Unary r -> Sexpr.Expr.unary r.f (second_pass r.x)
+            | Sexpr.Expr.Binary r ->
+                Sexpr.Expr.binary r.f (second_pass r.x) (second_pass r.y)
+            | Sexpr.Expr.Ite r ->
+                Sexpr.Expr.ite (second_pass r.c) (second_pass r.t)
+                  (second_pass r.e)
+            | _ -> n))
   in
   let ret = second_pass expr in
   (ret, nb_simplifications)
@@ -339,10 +350,10 @@ let relational_pass (expr : Sexpr.Expr.t) : Sexpr.Expr.t * int =
                 | Some b0 when size b0 <= size g -> ()
                 | _ -> best := Some g);
         match !best with
-        | Some g ->
+        | Some g when rewrite_accepted n g ->
             incr replacements;
             recurse_children g
-        | None -> recurse_children n)
+        | _ -> recurse_children n)
   and recurse_children n =
     match n with
     | Sexpr.Expr.Unary r -> Sexpr.Expr.unary r.f (go r.x)

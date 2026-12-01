@@ -208,7 +208,19 @@ let run_backend (problem : Synth_backends.problem) : Sexpr.Expr.t option * float
   in
   (result, Unix.gettimeofday () -. t0)
 
-let synthesize e new_leafs synthesis_timeout synthesis_repeat =
+let replace_greek_vars expr new_leafs =
+  let rec aux node =
+    if Hashtbl.mem new_leafs node then Hashtbl.find new_leafs node
+    else
+      match node with
+      | Sexpr.Expr.Unary r -> Sexpr.Expr.unary r.f (aux r.x)
+      | Sexpr.Expr.Binary r -> Sexpr.Expr.binary r.f (aux r.x) (aux r.y)
+      | Sexpr.Expr.Ite r -> Sexpr.Expr.ite (aux r.c) (aux r.t) (aux r.e)
+      | _ -> node
+  in
+  aux expr
+
+let synthesize ~original e new_leafs synthesis_timeout synthesis_repeat =
   check_timeout ();
   let synthesis_timeout =
     if !g_total_timeout <= 0. then synthesis_timeout
@@ -236,13 +248,16 @@ let synthesize e new_leafs synthesis_timeout synthesis_repeat =
       let previous_size = Greysynth_utils.Utils.size_of_expr e in
       let is_smaller = synth_size < previous_size in
 
-      (* Samples only show the result is plausible; optionally prove it.
-         Only a proven non-equivalence rejects (unknown/timeout keeps it). *)
+      (* Samples only show the result is plausible; when rejection is enabled,
+         check equivalence on the restored contextual expression and fail closed
+         on unknown/timeout. *)
       let rejected =
         is_smaller && !c_reject_non_equiv_simplifications
         &&
+        let restored = replace_greek_vars synth_expr new_leafs in
         let is_equiv, _time, _ =
-          Greysynth_utils.Utils.are_equivalent e synth_expr (Some 20)
+          Greysynth_utils.Utils.are_equivalent original restored
+            (Some !c_equiv_timeout)
         in
         match is_equiv with
         | Yes ->
@@ -252,8 +267,8 @@ let synthesize e new_leafs synthesis_timeout synthesis_repeat =
             _log_warn "synth" "NOT equivalent -- rejecting";
             true
         | _ ->
-            _log_warn "synth" "equivalence check timed out -- keeping";
-            false
+            _log_warn "synth" "equivalence check inconclusive -- rejecting";
+            true
       in
       let is_simplification = is_smaller && not rejected in
 
@@ -281,17 +296,6 @@ let synthesize e new_leafs synthesis_timeout synthesis_repeat =
         Some (synth_expr, time))
       else None
 
-let replace_greek_vars expr new_leafs =
-  let rec aux node =
-    if Hashtbl.mem new_leafs node then Hashtbl.find new_leafs node
-    else
-      match node with
-      | Sexpr.Expr.Unary r -> Sexpr.Expr.unary r.f (aux r.x)
-      | Sexpr.Expr.Binary r -> Sexpr.Expr.binary r.f (aux r.x) (aux r.y)
-      | _ -> node
-  in
-  aux expr
-
 let simplify_with_horizon (horizon : int) synthesis_timeout synthesis_repeat
     (expr : Sexpr.Expr.t) =
   Hashtbl.clear chs_cache_per_horizon;
@@ -305,7 +309,7 @@ let simplify_with_horizon (horizon : int) synthesis_timeout synthesis_repeat
     let n', new_leafs = truncate node horizon in
 
     let synthesized_expression =
-      synthesize n' new_leafs synthesis_timeout synthesis_repeat
+      synthesize ~original:node n' new_leafs synthesis_timeout synthesis_repeat
     in
 
     let ret =
@@ -338,11 +342,15 @@ let simplify_with_horizon (horizon : int) synthesis_timeout synthesis_repeat
       match
         (!c_local_cache, Hashtbl.find_opt chs_cache_per_horizon outhash)
       with
-      | true, Some cached_node ->
+      | true, Some cached_node
+        when (not !c_reject_non_equiv_simplifications)
+             || Greysynth_utils.Utils.are_equivalent node cached_node
+                  (Some !c_equiv_timeout)
+                |> (fun (r, _, _) -> r = Yes) ->
           Greysynth_utils.Utils.increment_counter log_chs_cache_hits_per_horizon
             horizon;
           cached_node
-      | false, _ | true, None ->
+      | _ ->
           let processed_node = process node in
           let simplified_node =
             match processed_node with
@@ -387,7 +395,7 @@ let simplify_global synthesis_timeout synthesis_repeat (expr : Sexpr.Expr.t) =
     else
       let n', new_leafs = truncate node h in
       let synthesized_expression =
-        synthesize n' new_leafs synthesis_timeout synthesis_repeat
+        synthesize ~original:node n' new_leafs synthesis_timeout synthesis_repeat
       in
       match synthesized_expression with
       | Some (synth_expr, time) ->
@@ -411,8 +419,13 @@ let simplify_global synthesis_timeout synthesis_repeat (expr : Sexpr.Expr.t) =
         let outhash = !evaluator.node_to_outhash node in
         if !c_local_cache then (
           match Hashtbl.find_opt cache outhash with
-          | Some cached_node -> cached_node
-          | None ->
+          | Some cached_node
+            when (not !c_reject_non_equiv_simplifications)
+                 || Greysynth_utils.Utils.are_equivalent node cached_node
+                      (Some !c_equiv_timeout)
+                    |> (fun (r, _, _) -> r = Yes) ->
+              cached_node
+          | _ ->
               let result = process_node node outhash in
               Hashtbl.replace cache outhash result;
               result)

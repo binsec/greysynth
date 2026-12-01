@@ -47,11 +47,11 @@ let test_global_timeout_clamp () =
       None);
   Config.g_total_timeout := 3.0;
   Config.g_start_time := Unix.gettimeofday () -. 1.2;
-  ignore (Synthesis.synthesize expr leaves 30 1);
+  ignore (Synthesis.synthesize ~original:expr expr leaves 30 1);
   let timed_out =
     Config.g_start_time := Unix.gettimeofday () -. 2.5;
     try
-      ignore (Synthesis.synthesize expr leaves 30 1);
+      ignore (Synthesis.synthesize ~original:expr expr leaves 30 1);
       false
     with Config.Timeout_exception -> true
   in
@@ -156,10 +156,50 @@ let test_parser_roundtrips () =
   require (E.sizeof (String_to_sexpr.parse "3<8> ** 0") = 8)
     "3<8> ** 0 should preserve 8-bit width"
 
+let test_smt_and_fail_closed () =
+  (* Width mismatch must refute immediately *)
+  let res, _, _ = U.are_equivalent (c 8 1) (c 16 1) (Some 5) in
+  require (res = U.No) "width mismatch must return No";
+  let has_solver =
+    Option.is_some Libsolver.bitwuzla_cxx
+    || Option.is_some Libsolver.bitwuzla_c
+    || Option.is_some Libsolver.z3
+  in
+  if has_solver then (
+    let check label expected lhs rhs =
+      let actual, _, _ = U.are_equivalent lhs rhs (Some 5) in
+      require (actual = expected) label
+    in
+    check "udiv" U.Yes (E.binary E.Udiv (c 8 251) (c 8 3)) (c 8 83);
+    check "smod uses signed remainder" U.Yes
+      (E.binary E.Smod (c 8 (-5)) (c 8 3)) (c 8 (-2));
+    check "concat" U.Yes
+      (E.binary E.Concat (c 8 0x12) (c 8 0x34)) (c 16 0x1234);
+    check "ite" U.Yes (E.ite (E.binary E.Ult (c 8 1) (c 8 2)) (c 8 7) (c 8 9)) (c 8 7);
+    let x = E.var "x" 64 "x" and y = E.var "y" 64 "y" in
+    let shift_diff =
+      E.binary E.Xor
+        (E.binary E.Lsl x (E.binary E.And y (c 64 63)))
+        (E.binary E.Lsl x y)
+    in
+    check "variable shift diff != 0" U.No shift_diff (c 64 0);
+    (* Opt-in reject_non_equiv_simplifications guards OES even with 1 sample,
+       and rejecting an observationally-constant root must not crash on uncached children *)
+    Config.evaluator := Sample_evaluator.make 2;
+    Config.c_reject_non_equiv_simplifications := true;
+    Config.c_equiv_timeout := 5;
+    let x8 = E.var "x" 8 "x" in
+    let prod = E.binary E.Mul x8 (E.binary E.Minus x8 (c 8 1)) in
+    let simp, _ = Oes.linear_simplify ~seed:false prod in
+    Config.c_reject_non_equiv_simplifications := false;
+    require (E.is_equal simp prod)
+      "reject_non_equiv_simplifications must safely reject unsound constant collapse (x*(x-1) -> 0 on samples 0,1)")
+
 let () =
   test_binsec_simplify ();
   test_global_timeout_clamp ();
   test_sampling_semantics ();
   test_full_signature_equality ();
   test_parser_roundtrips ();
+  test_smt_and_fail_closed ();
   Printf.printf "bugfixes_test: passed\n"
