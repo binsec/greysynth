@@ -23,16 +23,23 @@
    per sample, keyed by node hash. *)
 
 open Libterm.Sexpr
-module IntSet = Set.Make (Int)
 
-type outhash = int
+type outhash = { digest : int; values : Bitvector.t list }
 
-let const_max_retries = 100
+(* Full output vector decides equality; digest folds every sample so hash tables
+   do not collapse signatures that share a corner-sample prefix. *)
+let signature values =
+  let digest =
+    List.fold_left
+      (fun seed value ->
+        Hashtbl.seeded_hash seed
+          (Bitvector.size_of value, Z.hash (Bitvector.value_of value)))
+      0 values
+  in
+  { digest; values }
 
 module Fingerprint = struct
-  module IdMap = Map.Make (Int)
-
-  type t = Bitvector.t IdMap.t
+  type t = outhash
 end
 
 type t = {
@@ -47,15 +54,12 @@ type t = {
 }
 
 let get_random_value size sample_id nb_samples =
-  let max_signed = (1 lsl (size - 1)) - 1 in
-  let min_signed = -(1 lsl (size - 1)) in
-
   match sample_id with
-  | 0 -> Bitvector.of_int ~size 0
-  | 1 -> Bitvector.of_int ~size 1
-  | 2 -> Bitvector.of_int ~size (-1)
-  | 3 -> Bitvector.of_int ~size max_signed
-  | 4 -> Bitvector.of_int ~size min_signed
+  | 0 -> Bitvector.zeros size
+  | 1 -> Bitvector.ones size
+  | 2 -> Bitvector.fill size
+  | 3 -> Bitvector.max_sbv size
+  | 4 -> Bitvector.min_sbv size
   | _ ->
       let threshold = nb_samples / 10 in
       if sample_id <= 4 + threshold then Bitvector.rand size
@@ -63,20 +67,60 @@ let get_random_value size sample_id nb_samples =
         let r = Random.int 101 - 50 in
         Bitvector.of_int ~size r
 
+(* Total SMT-LIB bitvector binary semantics, shared by [eval] and [eval_label]. *)
+let eval_binary f x y =
+  let width = Bitvector.size_of x in
+  if f <> Expr.Concat && width <> Bitvector.size_of y then
+    invalid_arg "sample evaluator: binary operand widths differ";
+  let count = Bitvector.value_of y in
+  match f with
+  | Expr.Lsl | Expr.Lsr | Expr.Asr ->
+      if Z.geq count (Z.of_int width) then
+        if f = Expr.Asr && Bitvector.is_neg x then Bitvector.fill width
+        else Bitvector.zeros width
+      else
+        let amount = Z.to_int count in
+        (match f with
+        | Expr.Lsl -> Bitvector.shift_left x amount
+        | Expr.Lsr -> Bitvector.shift_right x amount
+        | _ -> Bitvector.shift_right_signed x amount)
+  | Expr.Rol | Expr.Ror ->
+      let amount = Z.to_int (Z.rem count (Z.of_int width)) in
+      if f = Expr.Rol then Bitvector.rotate_left x amount
+      else Bitvector.rotate_right x amount
+  | Expr.Udiv when Bitvector.is_zeros y -> Bitvector.fill width
+  | Expr.Sdiv when Bitvector.is_zeros y ->
+      if Bitvector.is_neg x then Bitvector.ones width
+      else Bitvector.fill width
+  | Expr.Umod | Expr.Smod when Bitvector.is_zeros y -> x
+  | _ -> Term.Bv.binary f x y
+
 let make nb_samples : t =
-  let forbidden_sample_ids = ref IntSet.empty in
+  if nb_samples <= 0 then
+    invalid_arg "sample evaluator: nb_samples must be positive";
 
   let nb_models = ref nb_samples in
 
-  (* hash node to Bitvector value *)
-  let nodes_val : (int, Bitvector.t) Hashtbl.t array =
-    Array.init (10 * !nb_models) (fun _ -> Hashtbl.create 32)
+  (* Map full expression keys (via Sexpr.BvTbl) to Bitvector values per sample *)
+  let nodes_val : (int, Bitvector.t Sexpr.BvTbl.t) Hashtbl.t =
+    Hashtbl.create nb_samples
+  in
+  let fingerprints : Fingerprint.t Sexpr.BvTbl.t = Sexpr.BvTbl.create 100 in
+
+  let sample_cache sample_id =
+    if sample_id < 0 then
+      invalid_arg "sample evaluator: sample id must be nonnegative";
+    match Hashtbl.find_opt nodes_val sample_id with
+    | Some cache -> cache
+    | None ->
+        let cache = Sexpr.BvTbl.create 32 in
+        Hashtbl.add nodes_val sample_id cache;
+        cache
   in
 
   let rec eval (node : Sexpr.Expr.t) (sample_id : int) : Bitvector.t =
-    let hash = Hashtbl.hash node in
-
-    match Hashtbl.find_opt nodes_val.(sample_id) hash with
+    let cache = sample_cache sample_id in
+    match Sexpr.BvTbl.find_opt cache node with
     | Some result -> result
     | None ->
         let result =
@@ -84,16 +128,10 @@ let make nb_samples : t =
           | Expr.Cst n -> n
           | Expr.Var v -> get_random_value v.size sample_id !nb_models
           | Expr.Unary { f; x; _ } -> Term.Bv.unary f (eval x sample_id)
-          | Expr.Binary { f; x; y; _ } -> (
+          | Expr.Binary { f; x; y; _ } ->
               let x_term = eval x sample_id in
               let y_term = eval y sample_id in
-              match f with
-              | Sexpr.Expr.Lsl | Sexpr.Expr.Lsr | Sexpr.Expr.Asr
-              | Sexpr.Expr.Rol | Sexpr.Expr.Ror ->
-                  let mask = Term.Bv.of_int ~size:(Bitvector.size_of y_term) 63 in
-                  let masked_y = Term.Bv.binary Sexpr.Expr.And y_term mask in
-                  Term.Bv.binary f x_term masked_y
-              | _ -> Term.Bv.binary f x_term y_term)
+              eval_binary f x_term y_term
           | Expr.Ite { c; t; e; _ } ->
               (* condition is a 1-bit truth value; evaluate only the taken
                  branch (avoids spurious division-by-zero in the other one) *)
@@ -101,7 +139,7 @@ let make nb_samples : t =
               else eval t sample_id
           | _ -> failwith "Not implemented"
         in
-        Hashtbl.add nodes_val.(sample_id) hash result;
+        Sexpr.BvTbl.add cache node result;
         result
   in
 
@@ -122,7 +160,7 @@ let make nb_samples : t =
           | Expr.Unary { f; x; _ } ->
               Term.Bv.unary f (eval_label ~debug x sample_id relations)
           | Expr.Binary { f; x; y; _ } ->
-              Term.Bv.binary f
+              eval_binary f
                 (eval_label ~debug x sample_id relations)
                 (eval_label ~debug y sample_id relations)
           | Expr.Cst n -> n
@@ -138,50 +176,23 @@ let make nb_samples : t =
         result
   in
 
-  let reset sample_id = Hashtbl.clear nodes_val.(sample_id) in
-
-  let node_to_fingerprint (expr : Sexpr.Expr.t) : Fingerprint.t =
-    let samples = ref Fingerprint.IdMap.empty in
-    let current_sid = ref 0 in
-    let count = ref 0 in
-
-    while !count < !nb_models do
-      try
-        let value = eval expr !current_sid in
-        samples := Fingerprint.IdMap.add !current_sid value !samples;
-        incr count;
-        incr current_sid
-      with Division_by_zero ->
-        incr current_sid;
-        (* If the difference between tried IDs and successful IDs exceeds retries *)
-        if !current_sid - !count > const_max_retries then
-          failwith "Too many division by zero errors"
-    done;
-
-    !samples
+  let reset sample_id =
+    Hashtbl.remove nodes_val sample_id;
+    Sexpr.BvTbl.clear fingerprints
   in
 
-  let node_to_outhash (expr : Expr.t) : int =
-    let fails = ref 0 in
-    let rec aux sample_id =
-      if IntSet.mem sample_id !forbidden_sample_ids then (
-        incr fails;
-        aux (sample_id + 1))
-      else if sample_id - !fails >= !nb_models then []
-      else if sample_id >= !nb_models * 10 then
-        failwith "Too many sampling retries!"
-      else
-        try
-          let value = eval expr sample_id in
-          value :: aux (sample_id + 1)
-        with Division_by_zero ->
-          incr fails;
-          forbidden_sample_ids := IntSet.add sample_id !forbidden_sample_ids;
-          aux (sample_id + 1)
-    in
+  let node_to_outhash (expr : Expr.t) : outhash =
+    match Sexpr.BvTbl.find_opt fingerprints expr with
+    | Some sig_ -> sig_
+    | None ->
+        let values = List.init !nb_models (fun sid -> eval expr sid) in
+        let sig_ = signature values in
+        Sexpr.BvTbl.add fingerprints expr sig_;
+        sig_
+  in
 
-    let out_array = aux 0 |> Array.of_list in
-    Hashtbl.hash (Array.to_list out_array)
+  let node_to_fingerprint (expr : Sexpr.Expr.t) : Fingerprint.t =
+    node_to_outhash expr
   in
 
   let eval_all expr =
@@ -193,15 +204,8 @@ let make nb_samples : t =
 
   let is_node_constant : Expr.t -> Bitvector.t option =
    fun expr ->
-    let hash = Hashtbl.hash expr in
-    let values = ref [] in
-    (try
-       for sample_id = 0 to !nb_models - 1 do
-         if not (IntSet.mem sample_id !forbidden_sample_ids) then
-           values := Hashtbl.find nodes_val.(sample_id) hash :: !values
-       done
-     with Not_found -> values := []);
-    match !values with
+    let sig_ = node_to_outhash expr in
+    match sig_.values with
     | [] -> None
     | first :: rest ->
         if List.for_all (fun x -> Bitvector.equal x first) rest then

@@ -232,7 +232,12 @@ let run obf config gt =
   let result = run_passes gt obf in
   (* final OES clean-up, skipped once out of time *)
   let result =
-    if !c_oes && not !g_has_timedout then oes_quiet result else result
+    if !c_oes && not !g_has_timedout then
+      try oes_quiet result
+      with Timeout_exception ->
+        g_has_timedout := true;
+        result
+    else result
   in
   check_equiv gt ~tag:"final" log_final_is_equiv result;
 

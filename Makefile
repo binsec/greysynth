@@ -28,6 +28,9 @@ build:
 
 install:
 	dune install
-	
+
+test:
+	dune runtest
+
 clean:
-	rm -rf ./_build
+	dune clean

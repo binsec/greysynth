@@ -72,25 +72,6 @@ The last argument is a JSON file; `default.json` is a working example.
 | `balanced_tree`, `sampling_strategy` | Currently only recorded in the report. |
 
 
-## Known limitations
-
-**Shifts by a variable amount can be simplified unsoundly.** The sample
-evaluator (`src/greysynth/sample_evaluator.ml`) reduces shift amounts modulo
-64, as x86 does, whereas SMT-LIB bit-vector semantics, used for the
-equivalence checks, gives 0 (or the sign bits for `>>s`) once the amount
-reaches the bit width. Expressions that differ only for such large amounts get
-the same signature, and OES can merge them. For example
-`(x << (y & 63)) ^ (x << y)` is simplified to `0`, although it is not
-equivalent (counter-example: `x = 1`, `y = 2^63`).
-
-In addition, `eval_label`, which computes the synthesis samples of truncated
-sub-trees, does not reduce shift amounts, so a synthesis sample can mix both
-semantics.
-
-Shifts by a constant smaller than the width, the common case in MBA, are not
-affected. With a ground truth and `check_equiv`, an affected result shows up as
-`"equiv": "no"`.
-
 # Cite us
 
 ```bibtex
