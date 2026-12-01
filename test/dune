@@ -7,6 +7,7 @@
   greysynth.string_to_sexpr
   greysynth.utils
   binsec.smt
-  binsec.sse.term)
+  binsec.sse.term
+  unix)
  (flags
   (:standard -open Binsec -open Smt -open Libsse -open Libterm -w "-58")))
