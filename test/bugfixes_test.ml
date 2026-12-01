@@ -129,9 +129,37 @@ let test_full_signature_equality () =
   require (ev.node_to_outhash (c 8 0) <> ev.node_to_outhash (c 64 0))
     "8-bit and 64-bit zero constants must not share an outhash"
 
+let test_parser_roundtrips () =
+  (* Whitespace-free shift lexing *)
+  require
+    (E.is_equal (String_to_sexpr.parse "x<<y") (String_to_sexpr.parse "x << y"))
+    "x<<y must parse identically to x << y";
+  (* Round-trip all operators, widths, and special variable names *)
+  let x = E.var "x!1" 8 "x!1" and y = E.var "x!2" 8 "x!2" in
+  let roundtrip e =
+    let printed = U.pp e in
+    let parsed = String_to_sexpr.parse printed in
+    require (E.is_equal e parsed) ("round-trip mismatch: " ^ printed)
+  in
+  List.iter
+    (fun op -> roundtrip (E.binary op x y))
+    [ E.Plus; E.Minus; E.Mul; E.Udiv; E.Sdiv; E.Umod; E.Smod;
+      E.And; E.Or; E.Xor; E.Lsl; E.Lsr; E.Asr; E.Rol; E.Ror;
+      E.Concat; E.Eq; E.Diff; E.Ule; E.Ult; E.Uge; E.Ugt;
+      E.Sle; E.Slt; E.Sge; E.Sgt ];
+  roundtrip (E.ite (E.binary E.Ult x y) (c 8 3) y);
+  roundtrip (E.unary (E.Uext 8) x);
+  roundtrip (E.restrict ~lo:2 ~hi:5 x);
+  (* uext/power width preservation *)
+  require (E.sizeof (String_to_sexpr.parse "uext(8) 1") = 72)
+    "uext(8) 1 should extend 64-bit default literal to 72 bits";
+  require (E.sizeof (String_to_sexpr.parse "3<8> ** 0") = 8)
+    "3<8> ** 0 should preserve 8-bit width"
+
 let () =
   test_binsec_simplify ();
   test_global_timeout_clamp ();
   test_sampling_semantics ();
   test_full_signature_equality ();
+  test_parser_roundtrips ();
   Printf.printf "bugfixes_test: passed\n"

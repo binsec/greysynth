@@ -65,13 +65,16 @@ type token =
   | SEXT of int                   (* sext(n) *)
   | RESTRICT of int * int         (* restrict(lo,hi) *)
   | EQ                            (* = (also ==) *)
+  | DIFF                          (* != *)
+  | ULE | ULT | UGE | UGT         (* <=u, <u, >=u, >u *)
+  | SLE | SLT | SGE | SGT         (* <=s, <s, >=s, >s *)
   | QUESTION                      (* ? *)
   | COLON                         (* : *)
   | EOF
 
 (** Expression AST *)
 type expr =
-  | Const of Z.t * int            (* constant with resolved size *)
+  | Const of Z.t * int * bool     (* constant, resolved size, explicit width *)
   | Var of string * int           (* variable with resolved size *)
   | BinOp of binop * expr * expr
   | UnOp of unop * expr
@@ -84,7 +87,8 @@ type expr =
 and binop =
   | Add | Sub | Mul | Udiv | Sdiv | Umod | Smod
   | Lsl | Lsr | Asr | Rol | Ror
-  | And | Or | Xor | Concat | Eq
+  | And | Or | Xor | Concat
+  | Eq | Diff | Ule | Ult | Uge | Ugt | Sle | Slt | Sge | Sgt
 
 and unop =
   | Not | Minus
@@ -149,17 +153,46 @@ module Lexer = struct
     String.sub buf.input start (buf.pos - start)
 
   let read_size buf =
-    (* Read <64> format *)
+    (* Read <64> format; backtrack if '<' starts an operator like '<<' or '<u' *)
     if peek buf = Some '<' then (
+      let saved = buf.pos in
       advance buf;
-      let size_str = read_ident buf in
-      if peek buf = Some '>' then (
+      let start = buf.pos in
+      while match peek buf with
+        | Some ('0'..'9') -> advance buf; true
+        | _ -> false
+      do () done;
+      let len = buf.pos - start in
+      if len > 0 && peek buf = Some '>' then (
         advance buf;
-        (try Some (int_of_string size_str) with _ -> None)
-      ) else
+        let sz = int_of_string (String.sub buf.input start len) in
+        if sz <= 0 then raise (Failure "Bitvector width must be positive");
+        Some sz
+      ) else (
+        buf.pos <- saved;
         None
+      )
     ) else
       None
+
+  let read_quoted_ident buf =
+    let start = buf.pos in
+    advance buf; (* opening quote *)
+    let closed = ref false in
+    while (not !closed) && buf.pos < String.length buf.input do
+      match buf.input.[buf.pos] with
+      | '\\' ->
+          advance buf;
+          if buf.pos < String.length buf.input then advance buf
+      | '"' ->
+          advance buf;
+          closed := true
+      | _ -> advance buf
+    done;
+    if not !closed then raise (Failure "Unterminated quoted variable name");
+    let literal = String.sub buf.input start (buf.pos - start) in
+    try Scanf.sscanf literal "%S" Fun.id
+    with _ -> raise (Failure ("Invalid quoted variable name: " ^ literal))
 
   let next buf : token =
     skip_whitespace buf;
@@ -209,32 +242,47 @@ module Lexer = struct
           MOD
     | Some '<' ->
         advance buf;
-        if peek buf = Some '<' then (
-          advance buf;
-          LSHIFT
-        ) else (
-          (* Could be the start of a size annotation, backtrack *)
-          buf.pos <- buf.pos - 1;
-          raise (Failure "Unexpected < token")
-        )
+        (match peek buf with
+        | Some '<' -> advance buf; LSHIFT
+        | Some '=' ->
+            advance buf;
+            (match peek buf with
+            | Some 'u' -> advance buf; ULE
+            | Some 's' -> advance buf; SLE
+            | _ -> raise (Failure "Expected 'u' or 's' after '<='"))
+        | Some 'u' -> advance buf; ULT
+        | Some 's' -> advance buf; SLT
+        | _ ->
+            buf.pos <- buf.pos - 1;
+            raise (Failure "Unexpected < token"))
     | Some '>' ->
         advance buf;
-        if peek buf = Some '>' then (
-          advance buf;
-          if peek buf = Some 's' then (
+        (match peek buf with
+        | Some '>' ->
             advance buf;
-            LSRS
-          ) else
-            LSRU
-        ) else (
-          buf.pos <- buf.pos - 1;
-          raise (Failure "Unexpected > token")
-        )
+            if peek buf = Some 's' then (advance buf; LSRS) else LSRU
+        | Some '=' ->
+            advance buf;
+            (match peek buf with
+            | Some 'u' -> advance buf; UGE
+            | Some 's' -> advance buf; SGE
+            | _ -> raise (Failure "Expected 'u' or 's' after '>='"))
+        | Some 'u' -> advance buf; UGT
+        | Some 's' -> advance buf; SGT
+        | _ ->
+            buf.pos <- buf.pos - 1;
+            raise (Failure "Unexpected > token"))
     | Some '&' -> advance buf; AND
     | Some '|' -> advance buf; OR
     | Some '^' -> advance buf; XOR
     | Some '~' -> advance buf; NOT
-    | Some '!' -> advance buf; NOT
+    | Some '!' ->
+        advance buf;
+        if peek buf = Some '=' then (advance buf; DIFF) else NOT
+    | Some '"' ->
+        let ident = read_quoted_ident buf in
+        let size = read_size buf in
+        VAR (ident, size)
     | Some ('0'..'9') ->
         let num = read_number buf in
         let size = read_size buf in
@@ -320,10 +368,16 @@ module Parser = struct
     let left = parse_or state in
     let rec loop left =
       match peek state with
-      | EQ ->
-          advance state;
-          let right = parse_or state in
-          loop (BinOp (Eq, left, right))
+      | EQ -> advance state; loop (BinOp (Eq, left, parse_or state))
+      | DIFF -> advance state; loop (BinOp (Diff, left, parse_or state))
+      | ULE -> advance state; loop (BinOp (Ule, left, parse_or state))
+      | ULT -> advance state; loop (BinOp (Ult, left, parse_or state))
+      | UGE -> advance state; loop (BinOp (Uge, left, parse_or state))
+      | UGT -> advance state; loop (BinOp (Ugt, left, parse_or state))
+      | SLE -> advance state; loop (BinOp (Sle, left, parse_or state))
+      | SLT -> advance state; loop (BinOp (Slt, left, parse_or state))
+      | SGE -> advance state; loop (BinOp (Sge, left, parse_or state))
+      | SGT -> advance state; loop (BinOp (Sgt, left, parse_or state))
       | _ -> left
     in
     loop left
@@ -447,17 +501,17 @@ module Parser = struct
         let right = parse_unary state in
         (* Special case: 2**expr → 1 << expr *)
         (match left with
-        | Const (base_z, base_sz) when Z.equal base_z (Z.of_int 2) ->
-            BinOp (Lsl, Const (Z.one, base_sz), right)
+        | Const (base_z, base_sz, base_exp) when Z.equal base_z (Z.of_int 2) ->
+            BinOp (Lsl, Const (Z.one, base_sz, base_exp), right)
         | _ ->
             (* General case: exponent must be a constant *)
             (match right with
-            | Const (exp_z, _) ->
+            | Const (exp_z, _, _) ->
                 let exp = Z.to_int exp_z in
                 if exp < 0 then
                   raise (Failure "Power exponent must be non-negative")
                 else if exp = 0 then
-                  Const (Z.one, 1)
+                  Power (left, 0)
                 else if exp = 1 then
                   left
                 else
@@ -481,11 +535,11 @@ module Parser = struct
         UnOp (Minus, expr)
     | UEXT size ->
         advance state;
-        let expr = parse_unary_with_ext_size state (Some size) in
+        let expr = parse_unary state in
         Uext (size, expr)
     | SEXT size ->
         advance state;
-        let expr = parse_unary_with_ext_size state (Some size) in
+        let expr = parse_unary state in
         Sext (size, expr)
     | RESTRICT (lo, hi) ->
         advance state;
@@ -493,59 +547,18 @@ module Parser = struct
         Restrict (lo, hi, expr)
     | _ -> parse_postfix state
 
-  and parse_unary_with_ext_size state ext_size =
-    match peek state with
-    | NOT ->
-        advance state;
-        let expr = parse_unary_with_ext_size state ext_size in
-        UnOp (Not, expr)
-    | MINUS ->
-        advance state;
-        let expr = parse_unary_with_ext_size state ext_size in
-        UnOp (Minus, expr)
-    | _ -> parse_postfix_with_ext_size state ext_size
-
-  and parse_postfix_with_ext_size state ext_size =
-    parse_primary_with_ext_size state ext_size
-
-  and parse_primary_with_ext_size state ext_size =
-    match peek state with
-    | INT (num, size_opt) ->
-        advance state;
-        let resolved_size =
-          match size_opt with
-          | Some sz -> sz
-          | None ->
-              (* If this constant is operand of uext/sext, use that size as default *)
-              (match ext_size with
-              | Some sz -> sz
-              | None -> state.lexbuf.Lexer.default_size)
-        in
-        Const (num, resolved_size)
-    | VAR (name, size_opt) ->
-        advance state;
-        let resolved_size = resolve_size state name size_opt in
-        Var (name, resolved_size)
-    | LPAREN ->
-        advance state;
-        let expr = parse_expr state in
-        (match peek state with
-        | RPAREN -> advance state; expr
-        | _ -> raise (Failure "Expected )"))
-    | _ -> raise (Failure "Expected expression")
-
   and parse_postfix state = parse_primary state
 
   and parse_primary state =
     match peek state with
     | INT (num, size_opt) ->
         advance state;
-        let resolved_size =
+        let resolved_size, explicit =
           match size_opt with
-          | Some sz -> sz
-          | None -> state.lexbuf.Lexer.default_size  (* Use default size for unsized constants *)
+          | Some sz -> (sz, true)
+          | None -> (state.lexbuf.Lexer.default_size, false)
         in
-        Const (num, resolved_size)
+        Const (num, resolved_size, explicit)
     | VAR (name, size_opt) ->
         advance state;
         let resolved_size = resolve_size state name size_opt in
@@ -575,10 +588,11 @@ let fits_in_bits (value : Z.t) (bits : int) : bool =
 (** Get the size of an expression *)
 let rec get_expr_size (expr : expr) : int =
   match expr with
-  | Const (_, sz) -> sz
+  | Const (_, sz, _) -> sz
   | Var (_, sz) -> sz
   | BinOp (Concat, e1, e2) -> get_expr_size e1 + get_expr_size e2  (* Concat: sum of sizes *)
-  | BinOp (Eq, _, _) -> 1  (* comparison yields a 1-bit truth value *)
+  | BinOp ((Eq | Diff | Ule | Ult | Uge | Ugt | Sle | Slt | Sge | Sgt), _, _) ->
+      1  (* comparison yields a 1-bit truth value *)
   | BinOp (_, e1, _) -> get_expr_size e1  (* Other binary ops: first operand size *)
   | UnOp (_, e) -> get_expr_size e
   | Uext (n, e) -> get_expr_size e + n
@@ -587,11 +601,13 @@ let rec get_expr_size (expr : expr) : int =
   | Power (e, _) -> get_expr_size e  (* Power result size = base size *)
   | Ite (_, t, _) -> get_expr_size t  (* result size = branch size *)
 
-(** Normalize constant sizes in the AST by adjusting them to match operand sizes *)
+(** Normalize constant sizes in the AST by adjusting unsized literals to match operand sizes *)
 let rec normalize_sizes (expr : expr) : expr =
   match expr with
   | Const _ -> expr
   | Var _ -> expr
+  | BinOp (Concat, e1, e2) ->
+      BinOp (Concat, normalize_sizes e1, normalize_sizes e2)
   | BinOp (op, e1, e2) ->
       let e1' = normalize_sizes e1 in
       let e2' = normalize_sizes e2 in
@@ -599,17 +615,17 @@ let rec normalize_sizes (expr : expr) : expr =
       let size1 = get_expr_size e1' in
       let size2 = get_expr_size e2' in
 
-      (* Adjust constant sizes to match the other operand's size when possible *)
+      (* Adjust unsized constant sizes to match the other operand's size when possible *)
       let e1'' =
         match e1' with
-        | Const (z, const_sz) when const_sz <> size2 && fits_in_bits z size2 ->
-            Const (z, size2)
+        | Const (z, const_sz, false) when const_sz <> size2 && fits_in_bits z size2 ->
+            Const (z, size2, false)
         | _ -> e1'
       in
       let e2'' =
         match e2' with
-        | Const (z, const_sz) when const_sz <> size1 && fits_in_bits z size1 ->
-            Const (z, size1)
+        | Const (z, const_sz, false) when const_sz <> size1 && fits_in_bits z size1 ->
+            Const (z, size1, false)
         | _ -> e2'
       in
       BinOp (op, e1'', e2'')
@@ -646,7 +662,7 @@ let equalize_sizes_sexpr (e1 : Sexpr.Expr.t) (e2 : Sexpr.Expr.t) : Sexpr.Expr.t 
 (** Convert AST to Sexpr.Expr.t *)
 let rec ast_to_sexpr (expr : expr) : Sexpr.Expr.t =
   match expr with
-  | Const (z, size) ->
+  | Const (z, size, _) ->
       let bv = Bitvector.create z size in
       Sexpr.Expr.constant bv
   | Var (name, size) ->
@@ -678,6 +694,15 @@ let rec ast_to_sexpr (expr : expr) : Sexpr.Expr.t =
           | Or -> Sexpr.Expr.binary Sexpr.Expr.Or se1' se2'
           | Xor -> Sexpr.Expr.binary Sexpr.Expr.Xor se1' se2'
           | Eq -> Sexpr.Expr.binary Sexpr.Expr.Eq se1' se2'
+          | Diff -> Sexpr.Expr.binary Sexpr.Expr.Diff se1' se2'
+          | Ule -> Sexpr.Expr.binary Sexpr.Expr.Ule se1' se2'
+          | Ult -> Sexpr.Expr.binary Sexpr.Expr.Ult se1' se2'
+          | Uge -> Sexpr.Expr.binary Sexpr.Expr.Uge se1' se2'
+          | Ugt -> Sexpr.Expr.binary Sexpr.Expr.Ugt se1' se2'
+          | Sle -> Sexpr.Expr.binary Sexpr.Expr.Sle se1' se2'
+          | Slt -> Sexpr.Expr.binary Sexpr.Expr.Slt se1' se2'
+          | Sge -> Sexpr.Expr.binary Sexpr.Expr.Sge se1' se2'
+          | Sgt -> Sexpr.Expr.binary Sexpr.Expr.Sgt se1' se2'
           | Concat -> assert false (* handled above *)))
   | UnOp (op, e) ->
       let se = ast_to_sexpr e in
@@ -695,6 +720,9 @@ let rec ast_to_sexpr (expr : expr) : Sexpr.Expr.t =
   | Restrict (lo, hi, e) ->
       let se = ast_to_sexpr e in
       Sexpr.Expr.restrict ~lo ~hi se
+  | Power (e, 0) ->
+      let sz = sexpr_sizeof (ast_to_sexpr e) in
+      Sexpr.Expr.constant (Bitvector.ones sz)
   | Power _ ->
       raise (Failure "Power should have been unrolled during parsing")
   | Ite (c, t, e) ->
